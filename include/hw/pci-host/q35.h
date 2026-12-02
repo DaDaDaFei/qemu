@@ -25,6 +25,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pcie_host.h"
 #include "hw/pci-host/pam.h"
+#include "hw/pci-host/pkvm_pci_mmio.h"
 #include "qemu/units.h"
 #include "qemu/range.h"
 #include "qom/object.h"
@@ -65,7 +66,24 @@ struct Q35PCIHost {
 
     bool pci_hole64_fix;
     MCHPCIState mch;
+
+    /*
+     * pKVM passthrough BAR allocator, created lazily on first use by
+     * q35_get_pkvm_mmio_allocator() from the actual q35 windows.
+     */
+    PkvmPciMmioAllocator *pkvm_mmio;
 };
+
+/*
+ * Returns the q35 machine's pKVM PCI MMIO allocator, creating it on
+ * first use.  Returns NULL when the machine is not a q35 host or the
+ * allocator could not be created.
+ */
+PkvmPciMmioAllocator *q35_get_pkvm_mmio_allocator(PCIDevice *pdev);
+
+/* hw/pci-host/q35_pkvm.c */
+PkvmPciMmioAllocator *q35_pkvm_create_allocator(Q35PCIHost *s,
+                                                uint64_t hole64_start);
 
 #define Q35_MASK(bit, ms_bit, ls_bit) \
 ((uint##bit##_t)(((1ULL << ((ms_bit) + 1)) - 1) & ~((1ULL << ls_bit) - 1)))

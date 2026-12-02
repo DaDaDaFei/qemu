@@ -148,6 +148,13 @@ typedef struct PCIIORegion {
     uint8_t type;
     MemoryRegion *memory;
     MemoryRegion *address_space;
+    /*
+     * Fixed guest mapping address pre-allocated by QEMU for pKVM
+     * passthrough BARs (no guest firmware programs them).  Once set,
+     * pci_bar_address() always returns this address; PCI_BAR_UNMAPPED
+     * when the BAR is not pinned.
+     */
+    pcibus_t pinned_addr;
 } PCIIORegion;
 
 #define PCI_ROM_SLOT 6

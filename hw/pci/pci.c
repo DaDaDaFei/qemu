@@ -1319,6 +1319,7 @@ void pci_register_bar(PCIDevice *pci_dev, int region_num,
 
     r = &pci_dev->io_regions[region_num];
     r->addr = PCI_BAR_UNMAPPED;
+    r->pinned_addr = PCI_BAR_UNMAPPED;
     r->size = size;
     r->type = type;
     r->memory = memory;
@@ -1473,6 +1474,17 @@ pcibus_t pci_bar_address(PCIDevice *d,
     if (!(cmd & PCI_COMMAND_MEMORY)) {
         return PCI_BAR_UNMAPPED;
     }
+
+    /*
+     * pKVM passthrough BAR: the address was pre-allocated by QEMU and
+     * registered with the hypervisor.  Keep the mapping fixed and
+     * ignore whatever the guest writes (e.g. sizing probes).
+     */
+    if (reg != PCI_ROM_SLOT &&
+        d->io_regions[reg].pinned_addr != PCI_BAR_UNMAPPED) {
+        return d->io_regions[reg].pinned_addr;
+    }
+
     new_addr = pci_config_get_bar_addr(d, reg, type, size);
     /* the ROM slot has a specific enable bit */
     if (reg == PCI_ROM_SLOT && !(new_addr & PCI_ROM_ADDRESS_ENABLE)) {

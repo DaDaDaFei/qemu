@@ -22,8 +22,6 @@
 #include "confidential-guest.h"
 #include <linux/kvm.h>
 
-struct PCIDevice;
-
 #define TYPE_PKVM_GUEST "pkvm-guest"
 
 OBJECT_DECLARE_TYPE(PkvmGuest, PkvmGuestClass, PKVM_GUEST)
@@ -87,11 +85,5 @@ int pkvm_guest_register_ptdev(uint16_t host_segment, uint16_t host_bdf,
 int pkvm_guest_set_ptdev_mmio_metadata(uint16_t segment, uint16_t bdf,
                                        struct kvm_protected_vm_ptdev_mmio_range *ranges,
                                        uint16_t nr_ranges);
-
-/*
- * VFIO BAR GPA pre-allocation for pKVM passthrough devices.  Uses the
- * machine-level PCI MMIO allocator (q35-owned).  Returns 0 on success.
- */
-int pkvm_vfio_allocate_bars(PCIDevice *pdev);
 
 #endif /* TARGET_I386_PKVM_H */

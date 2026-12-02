@@ -39,8 +39,3 @@ int pkvm_guest_set_ptdev_mmio_metadata(
 {
     return -ENOTSUP;
 }
-
-int pkvm_vfio_allocate_bars(PCIDevice *pdev)
-{
-    return -ENOTSUP;
-}
