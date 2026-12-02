@@ -714,12 +714,3 @@ int pkvm_guest_set_ptdev_mmio_metadata(
                               KVM_CAP_X86_PROTECTED_VM_FLAGS_SET_PTDEV_MMIO_METADATA,
                               (uint64_t)(uintptr_t)&metadata);
 }
-
-/*
- * VFIO BAR GPA allocation is provided by the machine-level PCI MMIO
- * allocator (q35-owned); wired up by the PCI BAR pre-allocation patch.
- */
-int pkvm_vfio_allocate_bars(PCIDevice *pdev)
-{
-    return -ENOTSUP;
-}

@@ -30,7 +30,9 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "hw/i386/pc.h"
+#include "hw/pci/pci_bus.h"
 #include "hw/pci-host/q35.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -68,6 +70,14 @@ static void q35_host_realize(DeviceState *dev, Error **errp)
                                 0, TYPE_PCIE_BUS);
 
     qdev_realize(DEVICE(&s->mch), BUS(pci->bus), &error_fatal);
+}
+
+static void q35_host_finalize(Object *obj)
+{
+    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
+
+    pkvm_pci_mmio_allocator_free(s->pkvm_mmio);
+    s->pkvm_mmio = NULL;
 }
 
 static const char *q35_host_root_bus_path(PCIHostState *host_bridge,
@@ -160,6 +170,34 @@ static void q35_host_get_pci_hole64_end(Object *obj, Visitor *v,
         value = hole64_end;
     }
     visit_type_uint64(v, name, &value, errp);
+}
+
+/*
+ * Returns the q35 machine's pKVM PCI MMIO allocator, creating it on
+ * first use from the actual q35 windows.
+ */
+PkvmPciMmioAllocator *q35_get_pkvm_mmio_allocator(PCIDevice *pdev)
+{
+    PCIBus *rootbus = pci_device_root_bus(pdev);
+    Q35PCIHost *s;
+
+    if (!rootbus ||
+        !object_dynamic_cast(OBJECT(rootbus->qbus.parent),
+                             TYPE_Q35_HOST_DEVICE)) {
+        return NULL;
+    }
+    s = Q35_HOST_DEVICE(rootbus->qbus.parent);
+
+    if (!s->pkvm_mmio) {
+        uint64_t hole64_start =
+            q35_host_get_pci_hole64_start_value(OBJECT(s));
+
+        s->pkvm_mmio = q35_pkvm_create_allocator(s, hole64_start);
+        if (!s->pkvm_mmio) {
+            error_report("q35: failed to create pKVM PCI MMIO allocator");
+        }
+    }
+    return s->pkvm_mmio;
 }
 
 /*
@@ -258,6 +296,7 @@ static const TypeInfo q35_host_info = {
     .parent     = TYPE_PCIE_HOST_BRIDGE,
     .instance_size = sizeof(Q35PCIHost),
     .instance_init = q35_host_initfn,
+    .instance_finalize = q35_host_finalize,
     .class_init = q35_host_class_init,
 };
 
