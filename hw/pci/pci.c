@@ -1208,6 +1208,15 @@ static PCIDevice *do_pci_register_device(PCIDevice *pci_dev,
     if (phase_check(PHASE_MACHINE_READY)) {
         pci_init_bus_master(pci_dev);
     }
+
+    /*
+     * Powered on early: realize() may already program BARs (pKVM
+     * passthrough pre-allocation writes the fixed addresses); with
+     * has_power left false those writes would be dropped by
+     * pci_update_mappings().
+     */
+    pci_dev->has_power = true;
+
     pci_dev->irq_state = 0;
     pci_config_alloc(pci_dev);
 
