@@ -51,6 +51,9 @@
 
 #include "hw/boards.h"
 #include "sysemu/stats.h"
+#if defined(TARGET_I386)
+#include "target/i386/pkvm.h"
+#endif
 
 /* This check must be after config-host.h is included */
 #ifdef CONFIG_EVENTFD
@@ -2980,6 +2983,22 @@ int kvm_cpu_exec(CPUState *cpu)
 {
     struct kvm_run *run = cpu->kvm_run;
     int ret, run_ret;
+#if defined(TARGET_I386)
+    /*
+     * pKVM: the hypervisor seals the protected VM once the guest has
+     * started and rejects further vCPU state writes.  Switch QEMU to
+     * the protected mode (skip further KVM_SET_* of guest state) right
+     * after the first KVM_RUN.
+     */
+    bool seal_pkvm = kvm_state->guest_state_protected;
+
+    if (!seal_pkvm) {
+        MachineState *ms = MACHINE(qdev_get_machine());
+
+        seal_pkvm = ms->cgs &&
+            object_dynamic_cast(OBJECT(ms->cgs), TYPE_PKVM_GUEST);
+    }
+#endif
 
     trace_kvm_cpu_exec();
 
@@ -3023,6 +3042,13 @@ int kvm_cpu_exec(CPUState *cpu)
         smp_rmb();
 
         run_ret = kvm_vcpu_ioctl(cpu, KVM_RUN, 0);
+
+#if defined(TARGET_I386)
+        if (seal_pkvm && run_ret == 0 &&
+            !qatomic_read(&kvm_state->guest_state_protected)) {
+            kvm_mark_guest_state_protected();
+        }
+#endif
 
         attrs = kvm_arch_post_run(cpu, run);
 
