@@ -1544,4 +1544,7 @@ struct kvm_create_guest_memfd {
 	__u64 reserved[6];
 };
 
+/* pKVM-IA protected VM support (x86), enabled via KVM_ENABLE_CAP */
+#define KVM_CAP_X86_PROTECTED_VM  0xffbadab2
+
 #endif /* __LINUX_KVM_H */

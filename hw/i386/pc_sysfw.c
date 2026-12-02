@@ -37,6 +37,7 @@
 #include "hw/block/flash.h"
 #include "sysemu/kvm.h"
 #include "sev.h"
+#include "target/i386/pkvm.h"
 
 #define FLASH_SECTOR_SIZE 4096
 
@@ -217,6 +218,11 @@ void pc_system_firmware_init(PCMachineState *pcms,
     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
     int i;
     BlockBackend *pflash_blk[ARRAY_SIZE(pcms->flash)];
+
+    if (pkvm_enabled()) {
+        /* pKVM direct boot: no BIOS, no flash */
+        return;
+    }
 
     if (!pcmc->pci_enabled) {
         x86_bios_rom_init(X86_MACHINE(pcms), "bios.bin", rom_memory, true);
