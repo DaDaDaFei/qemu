@@ -920,5 +920,51 @@ struct kvm_hyperv_eventfd {
 #define KVM_X86_SEV_VM		2
 #define KVM_X86_SEV_ES_VM	3
 #define KVM_X86_SNP_VM		4
+#define KVM_X86_PKVM_PROTECTED_VM	28
+
+/* pKVM protected VM firmware GPA / size, for KVM_CAP_X86_PROTECTED_VM */
+#define KVM_CAP_X86_PROTECTED_VM_FLAGS_SET_FW_GPA		0
+#define KVM_CAP_X86_PROTECTED_VM_FLAGS_INFO			1
+#define KVM_CAP_X86_PROTECTED_VM_FLAGS_SET_PTDEV_MMIO_METADATA	2
+#define KVM_CAP_X86_PROTECTED_VM_FLAGS_SET_PTDEV_PCI_ID	3
+
+#define KVM_PROTECTED_VM_PTDEV_PCI_ID_VERSION	1
+
+#define KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR	0
+
+struct kvm_protected_vm_info {
+	__u64 firmware_size;
+	__u64 __reserved[7];
+};
+
+struct kvm_protected_vm_ptdev_pci_id {
+	__u32 version;
+	__u32 flags;
+	__u16 host_segment;
+	__u16 host_bdf;
+	__u16 guest_segment;
+	__u16 guest_bdf;
+	__u32 reserved[2];
+};
+
+struct kvm_protected_vm_ptdev_mmio_metadata {
+	__u16 segment;
+	__u16 bdf;
+	__u16 nr_ranges;
+	__u16 generation;
+	__u32 flags;
+	__u64 ranges;
+	__u64 reserved[4];
+};
+
+struct kvm_protected_vm_ptdev_mmio_range {
+	__u64 guest_gpa;
+	__u64 size;
+	__u64 bar_offset;
+	__u8 bar_index;
+	__u8 kind;
+	__u16 reserved16;
+	__u32 reserved32;
+};
 
 #endif /* _ASM_X86_KVM_H */

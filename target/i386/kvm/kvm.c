@@ -37,6 +37,7 @@
 #include "sysemu/runstate.h"
 #include "kvm_i386.h"
 #include "../confidential-guest.h"
+#include "../pkvm.h"
 #include "sev.h"
 #include "xen-emu.h"
 #include "hyperv.h"
@@ -92,7 +93,7 @@
  * 255 kvm_msr_entry structs */
 #define MSR_BUF_SIZE 4096
 
-static void kvm_init_msrs(X86CPU *cpu);
+static int kvm_init_msrs(X86CPU *cpu);
 
 const KVMCapabilityInfo kvm_arch_required_capabilities[] = {
     KVM_CAP_INFO(SET_TSS_ADDR),
@@ -173,6 +174,7 @@ static const char *vm_type_name[] = {
     [KVM_X86_SEV_VM] = "SEV",
     [KVM_X86_SEV_ES_VM] = "SEV-ES",
     [KVM_X86_SNP_VM] = "SEV-SNP",
+    [KVM_X86_PKVM_PROTECTED_VM] = "pKVM",
 };
 
 bool kvm_is_vm_type_supported(int type)
@@ -2316,7 +2318,10 @@ int kvm_arch_init_vcpu(CPUState *cs)
         has_msr_tsc_aux = false;
     }
 
-    kvm_init_msrs(cpu);
+    r = kvm_init_msrs(cpu);
+    if (r < 0) {
+        goto fail;
+    }
 
     return 0;
 
@@ -3455,6 +3460,10 @@ static int kvm_put_sregs2(X86CPU *cpu)
 
     sregs.cr8 = cpu_get_apic_tpr(cpu->apic_state);
     sregs.apic_base = cpu_get_apic_base(cpu->apic_state);
+    if (pkvm_enabled()) {
+        /* pKVM-IA boots the guest directly in x2APIC mode */
+        sregs.apic_base |= MSR_IA32_APICBASE_EXTD;
+    }
 
     sregs.efer = env->efer;
 
@@ -3717,7 +3726,14 @@ static void kvm_msr_entry_add_perf(X86CPU *cpu, FeatureWordArray f)
 
 static int kvm_buf_set_msrs(X86CPU *cpu)
 {
-    int ret = kvm_vcpu_ioctl(CPU(cpu), KVM_SET_MSRS, cpu->kvm_msr_buf);
+    int ret;
+
+    if (pkvm_enabled()) {
+        /* drop MSRs the pKVM hypervisor does not allow to be set */
+        pkvm_filter_msr_buf(cpu->kvm_msr_buf);
+    }
+
+    ret = kvm_vcpu_ioctl(CPU(cpu), KVM_SET_MSRS, cpu->kvm_msr_buf);
     if (ret < 0) {
         return ret;
     }
@@ -3726,13 +3742,13 @@ static int kvm_buf_set_msrs(X86CPU *cpu)
         struct kvm_msr_entry *e = &cpu->kvm_msr_buf->entries[ret];
         error_report("error: failed to set MSR 0x%" PRIx32 " to 0x%" PRIx64,
                      (uint32_t)e->index, (uint64_t)e->data);
+        return -EIO;
     }
 
-    assert(ret == cpu->kvm_msr_buf->nmsrs);
     return 0;
 }
 
-static void kvm_init_msrs(X86CPU *cpu)
+static int kvm_init_msrs(X86CPU *cpu)
 {
     CPUX86State *env = &cpu->env;
 
@@ -3763,7 +3779,7 @@ static void kvm_init_msrs(X86CPU *cpu)
         kvm_msr_entry_add_vmx(cpu, env->features);
     }
 
-    assert(kvm_buf_set_msrs(cpu) == 0);
+    return kvm_buf_set_msrs(cpu);
 }
 
 static int kvm_put_msrs(X86CPU *cpu, int level)

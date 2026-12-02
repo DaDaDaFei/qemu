@@ -35,6 +35,7 @@
 #include "target/i386/cpu.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "target/i386/sev.h"
+#include "target/i386/pkvm.h"
 
 #include "hw/acpi/cpu_hotplug.h"
 #include "hw/irq.h"
@@ -741,6 +742,13 @@ void x86_load_linux(X86MachineState *x86ms,
             return;
         }
         protocol = 0;
+    }
+
+    if (pkvm_enabled()) {
+        /* pKVM direct boot: no BIOS, no fw_cfg; load into guest RAM */
+        fclose(f);
+        pkvm_direct_boot_load_kernel();
+        return;
     }
 
     if (protocol < 0x200 || !(header[0x211] & 0x01)) {

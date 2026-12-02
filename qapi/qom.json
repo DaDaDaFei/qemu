@@ -953,6 +953,20 @@
             '*legacy-vm-type': 'OnOffAuto' } }
 
 ##
+# @PkvmGuestProperties:
+#
+# Properties for pkvm-guest objects.
+#
+# @firmware-gpa: guest physical address of the protected VM firmware,
+#    for pKVM protected VMs that run a firmware image.  pKVM-IA direct
+#    boot does not use a firmware image; leave unset (default: 0).
+#
+# Since: 9.1
+##
+{ 'struct': 'PkvmGuestProperties',
+  'data': { '*firmware-gpa': 'uint64' } }
+
+##
 # @SevSnpGuestProperties:
 #
 # Properties for sev-snp-guest objects.  Most of these are direct
@@ -1078,6 +1092,7 @@
     { 'name': 'memory-backend-shm',
       'if': 'CONFIG_POSIX' },
     'pef-guest',
+    'pkvm-guest',
     { 'name': 'pr-manager-helper',
       'if': 'CONFIG_LINUX' },
     'qtest',
@@ -1151,6 +1166,7 @@
       'memory-backend-ram':         'MemoryBackendProperties',
       'memory-backend-shm':         { 'type': 'MemoryBackendShmProperties',
                                       'if': 'CONFIG_POSIX' },
+      'pkvm-guest':                 'PkvmGuestProperties',
       'pr-manager-helper':          { 'type': 'PrManagerHelperProperties',
                                       'if': 'CONFIG_LINUX' },
       'qtest':                      'QtestProperties',

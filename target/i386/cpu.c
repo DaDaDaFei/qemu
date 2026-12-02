@@ -28,6 +28,7 @@
 #include "hvf/hvf-i386.h"
 #include "kvm/kvm_i386.h"
 #include "sev.h"
+#include "pkvm.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qapi/qapi-visit-machine.h"
@@ -7215,6 +7216,10 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
 
     if (kvm_enabled()) {
         kvm_arch_reset_vcpu(cpu);
+        if (pkvm_enabled() && cpu_is_bsp(cpu)) {
+            /* pKVM direct boot: apply the kernel entry state */
+            pkvm_direct_boot_setup_vcpu();
+        }
     }
 
     x86_cpu_set_sgxlepubkeyhash(env);
