@@ -687,8 +687,7 @@ int pkvm_guest_register_ptdev(uint16_t host_segment, uint16_t host_bdf,
                               (uint64_t)(uintptr_t)&pci_id);
 }
 
-/* crosvm: PROTECTED_VM_PTDEV_MMIO_MAX_RANGES */
-#define PKVM_PTDEV_MMIO_MAX_RANGES  16
+/* PKVM_PTDEV_MMIO_MAX_RANGES lives in pkvm.h (shared with hw/vfio) */
 
 int pkvm_guest_set_ptdev_mmio_metadata(
     uint16_t segment, uint16_t bdf,
@@ -698,7 +697,7 @@ int pkvm_guest_set_ptdev_mmio_metadata(
         .segment = segment,
         .bdf = bdf,
         .nr_ranges = nr_ranges,
-        .generation = 0,
+        .generation = 1,
         .flags = 0,
         .ranges = (uint64_t)(uintptr_t)ranges,
     };
