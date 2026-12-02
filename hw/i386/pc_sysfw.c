@@ -221,6 +221,7 @@ void pc_system_firmware_init(PCMachineState *pcms,
 
     if (pkvm_enabled()) {
         /* pKVM direct boot: no BIOS, no flash */
+        pc_system_flash_cleanup_unused(pcms);
         return;
     }
 
