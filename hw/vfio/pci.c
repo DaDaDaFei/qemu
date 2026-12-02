@@ -44,6 +44,10 @@
 #include "migration/blocker.h"
 #include "migration/qemu-file.h"
 #include "sysemu/iommufd.h"
+#if defined(CONFIG_KVM) && defined(TARGET_I386)
+#include "hw/pci-host/q35.h"
+#include "target/i386/pkvm.h"
+#endif
 
 #define TYPE_VFIO_PCI_NOHOTPLUG "vfio-pci-nohotplug"
 
@@ -1795,6 +1799,267 @@ static void vfio_bars_register(VFIOPCIDevice *vdev)
     }
 }
 
+#if defined(CONFIG_KVM) && defined(TARGET_I386)
+/*
+ * pKVM protected passthrough registration.  The guest has no firmware
+ * to enumerate PCI and program BARs, so QEMU pre-allocates guest
+ * addresses from the q35 MMIO allocator, pins them (they are published
+ * to the hypervisor and must never move) and registers the device with
+ * KVM:
+ *
+ *   Step 1 (SET_PTDEV_MMIO_METADATA): the mappable MMIO ranges of each
+ *   BAR (minus the page-aligned MSI-X Table/PBA windows, which stay
+ *   trapped) the hypervisor may map directly.
+ *   Step 2 (SET_PTDEV_PCI_ID): the host/guest PCI address mapping.
+ *
+ * Mirrors crosvm's VfioPciDevice::build_protected_vm_ptdev_mmio_metadata
+ * and submit_protected_vm_ptdev_metadata.
+ */
+
+/* The hypervisor maps direct BARs at 4K granularity. */
+#define VFIO_PKVM_PAGE_SIZE  4096u
+
+/* "0000:02:00.0" -> segment 0, bdf 0x0200 */
+static int vfio_pkvm_parse_host_bdf(VFIOPCIDevice *vdev,
+                                    uint16_t *seg, uint16_t *bdf)
+{
+    unsigned s, b, d, f;
+
+    if (sscanf(vdev->vbasedev.name, "%x:%x:%x.%x", &s, &b, &d, &f) != 4 ||
+        s > 0xffff || b > 0xff || d > 0x1f || f > 7) {
+        return -EINVAL;
+    }
+    *seg = s;
+    *bdf = (b << 8) | (d << 3) | f;
+    return 0;
+}
+
+static int vfio_pkvm_add_mmio_range(
+    struct kvm_protected_vm_ptdev_mmio_range *ranges, uint16_t *nr_ranges,
+    uint8_t bar, uint64_t bar_addr, uint64_t off, uint64_t size)
+{
+    struct kvm_protected_vm_ptdev_mmio_range *r;
+
+    if (*nr_ranges >= PKVM_PTDEV_MMIO_MAX_RANGES) {
+        return -E2BIG;
+    }
+    r = &ranges[(*nr_ranges)++];
+    memset(r, 0, sizeof(*r));
+    r->guest_gpa = bar_addr + off;
+    r->size = size;
+    r->bar_offset = off;
+    r->bar_index = bar;
+    r->kind = KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR;
+    return 0;
+}
+
+/*
+ * Adds [off, off + size) of BAR @bar minus the (up to two) page-aligned
+ * MSI-X Table/PBA exclusion windows.  A window fully covering the range
+ * yields no segments.
+ */
+static int vfio_pkvm_add_bar_range(
+    struct kvm_protected_vm_ptdev_mmio_range *ranges, uint16_t *nr_ranges,
+    uint8_t bar, uint64_t bar_addr, uint64_t off, uint64_t size,
+    VFIOMSIXInfo *msix)
+{
+    uint64_t excl_start[2], excl_end[2], pos, end;
+    int n_excl = 0, i, ret;
+
+    if (msix) {
+        if (msix->table_bar == bar) {
+            excl_start[n_excl] = msix->table_offset & ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
+            excl_end[n_excl] = ROUND_UP(msix->table_offset +
+                                        msix->entries * PCI_MSIX_ENTRY_SIZE,
+                                        VFIO_PKVM_PAGE_SIZE);
+            n_excl++;
+        }
+        if (msix->pba_bar == bar) {
+            excl_start[n_excl] = msix->pba_offset & ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
+            excl_end[n_excl] = ROUND_UP(msix->pba_offset +
+                                        DIV_ROUND_UP(msix->entries, 64) * 8,
+                                        VFIO_PKVM_PAGE_SIZE);
+            n_excl++;
+        }
+    }
+    if (n_excl == 2 && excl_start[0] > excl_start[1]) {
+        uint64_t s = excl_start[0], e = excl_end[0];
+
+        excl_start[0] = excl_start[1];
+        excl_end[0] = excl_end[1];
+        excl_start[1] = s;
+        excl_end[1] = e;
+    }
+
+    pos = off;
+    end = off + size;
+    for (i = 0; i < n_excl; i++) {
+        if (excl_end[i] <= pos || excl_start[i] >= end) {
+            continue;
+        }
+        if (excl_start[i] > pos) {
+            ret = vfio_pkvm_add_mmio_range(ranges, nr_ranges, bar,
+                                           bar_addr, pos,
+                                           excl_start[i] - pos);
+            if (ret) {
+                return ret;
+            }
+        }
+        if (excl_end[i] >= end) {
+            return 0;
+        }
+        pos = excl_end[i];
+    }
+    if (pos < end) {
+        return vfio_pkvm_add_mmio_range(ranges, nr_ranges, bar,
+                                        bar_addr, pos, end - pos);
+    }
+    return 0;
+}
+
+static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
+{
+    struct kvm_protected_vm_ptdev_mmio_range
+        ranges[PKVM_PTDEV_MMIO_MAX_RANGES];
+    PCIDevice *pdev = &vdev->pdev;
+    PkvmPciMmioAllocator *alloc;
+    uint16_t nr_ranges = 0;
+    uint32_t saved_cmd, saved_bars[6];
+    uint16_t host_seg, host_bdf, guest_bdf;
+    bool has_mmio_bar = false;
+    int i, ret;
+
+    alloc = q35_get_pkvm_mmio_allocator(pdev);
+    if (!alloc) {
+        error_setg(errp, "pKVM passthrough requires the q35 PCI host");
+        return false;
+    }
+
+    /* Save BARs and command register for rollback. */
+    saved_cmd = pci_get_word(pdev->config + PCI_COMMAND);
+    for (i = 0; i < 6; i++) {
+        saved_bars[i] = pci_get_long(pdev->config + PCI_BASE_ADDRESS_0 +
+                                     i * 4);
+    }
+
+    /* Pre-allocate and pin guest addresses, program the BARs. */
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        VFIOBAR *bar = &vdev->bars[i];
+        PCIIORegion *r = &pdev->io_regions[i];
+        bool is_64 = bar->mem64;
+        uint64_t gpa;
+
+        if (!bar->size || bar->ioport) {
+            continue;
+        }
+
+        ret = pkvm_pci_mmio_allocate(alloc, 0,
+                                     pci_dev_bus_num(pdev), pdev->devfn,
+                                     i, bar->size, bar->size, is_64,
+                                     bar->type & PCI_BASE_ADDRESS_MEM_PREFETCH,
+                                     &gpa);
+        if (ret) {
+            error_setg_errno(errp, -ret,
+                             "pKVM: failed to allocate guest address "
+                             "for BAR %d", i);
+            goto fail;
+        }
+
+        r->pinned_addr = gpa;
+        pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + i * 4,
+                                 (uint32_t)gpa, 4);
+        if (is_64) {
+            pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + (i + 1) * 4,
+                                     (uint32_t)(gpa >> 32), 4);
+        }
+        has_mmio_bar = true;
+    }
+
+    if (!has_mmio_bar) {
+        error_setg(errp, "pKVM: passthrough device has no MMIO BAR");
+        goto fail;
+    }
+
+    /* Enable memory decode so the pinned mappings take effect. */
+    pci_default_write_config(pdev, PCI_COMMAND,
+                             saved_cmd | PCI_COMMAND_MEMORY, 2);
+
+    /* Build the mappable-range metadata (MSI-X windows excluded). */
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        VFIOBAR *bar = &vdev->bars[i];
+        VFIORegion *region = &bar->region;
+        int j;
+
+        if (bar->ioport || !region->size ||
+            !(region->flags & VFIO_REGION_INFO_FLAG_MMAP) ||
+            !region->nr_mmaps) {
+            continue;
+        }
+
+        for (j = 0; j < region->nr_mmaps; j++) {
+            VFIOMmap *mmap = &region->mmaps[j];
+
+            ret = vfio_pkvm_add_bar_range(ranges, &nr_ranges, i,
+                                          pdev->io_regions[i].pinned_addr,
+                                          mmap->offset, mmap->size,
+                                          vdev->msix);
+            if (ret) {
+                error_setg_errno(errp, -ret, "pKVM: too many MMIO ranges");
+                goto fail;
+            }
+        }
+    }
+
+    if (nr_ranges == 0) {
+        error_setg(errp, "pKVM: device exposes no mappable MMIO BAR");
+        goto fail;
+    }
+
+    /* Step 1: publish the MMIO metadata contract. */
+    guest_bdf = (pci_dev_bus_num(pdev) << 8) | pdev->devfn;
+    ret = pkvm_guest_set_ptdev_mmio_metadata(0, guest_bdf, ranges, nr_ranges);
+    if (ret) {
+        error_setg_errno(errp, -ret, "pKVM: SET_PTDEV_MMIO_METADATA failed");
+        goto fail;
+    }
+
+    /* Step 2: the host/guest PCI address mapping. */
+    ret = vfio_pkvm_parse_host_bdf(vdev, &host_seg, &host_bdf);
+    if (!ret) {
+        ret = pkvm_guest_register_ptdev(host_seg, host_bdf, 0, guest_bdf);
+    }
+    if (ret) {
+        /*
+         * Fail-safe, not fail-closed: the MMIO metadata published in
+         * Step 1 has no revocation ioctl.  The error still aborts
+         * realize so the VM never starts half-registered.
+         */
+        error_setg_errno(errp, -ret, "pKVM: SET_PTDEV_PCI_ID failed "
+                         "(MMIO metadata already published)");
+        goto fail;
+    }
+
+    return true;
+
+fail:
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        PCIIORegion *r = &pdev->io_regions[i];
+
+        if (r->pinned_addr != PCI_BAR_UNMAPPED) {
+            pkvm_pci_mmio_release(alloc, 0, pci_dev_bus_num(pdev),
+                                  pdev->devfn, i);
+            r->pinned_addr = PCI_BAR_UNMAPPED;
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + i * 4,
+                                 saved_bars[i], 4);
+    }
+    pci_default_write_config(pdev, PCI_COMMAND, saved_cmd, 2);
+    return false;
+}
+#endif /* CONFIG_KVM && TARGET_I386 */
+
 static void vfio_bars_exit(VFIOPCIDevice *vdev)
 {
     int i;
@@ -3114,6 +3379,12 @@ static void vfio_realize(PCIDevice *pdev, Error **errp)
     }
 
     vfio_bars_register(vdev);
+
+#if defined(CONFIG_KVM) && defined(TARGET_I386)
+    if (pkvm_enabled() && !vfio_pkvm_register_ptdev(vdev, errp)) {
+        goto out_teardown;
+    }
+#endif
 
     if (!vbasedev->mdev &&
         !pci_device_set_iommu_device(pdev, vbasedev->hiod, errp)) {

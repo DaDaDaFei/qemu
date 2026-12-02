@@ -79,6 +79,9 @@ void pkvm_filter_msr_buf(struct kvm_msrs *msrs);
  * pKVM ptdev registration (must happen before the first KVM_RUN, i.e.
  * before the hypervisor finalizes the protected VM).
  */
+/* crosvm: PROTECTED_VM_PTDEV_MMIO_MAX_RANGES */
+#define PKVM_PTDEV_MMIO_MAX_RANGES  16
+
 int pkvm_guest_register_ptdev(uint16_t host_segment, uint16_t host_bdf,
                               uint16_t guest_segment, uint16_t guest_bdf);
 
