@@ -1934,7 +1934,6 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
     uint16_t nr_ranges = 0;
     uint32_t saved_cmd, saved_bars[6];
     uint16_t host_seg, host_bdf, guest_bdf;
-    bool has_mmio_bar = false;
     int i, ret;
 
     alloc = q35_get_pkvm_mmio_allocator(pdev);
@@ -2011,7 +2010,6 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
                                      pci_dev_bus_num(pdev), pdev->devfn,
                                      bar_idx, bar->size, bar->size,
                                      bar->mem64,
-                                     bar->type & PCI_BASE_ADDRESS_MEM_PREFETCH,
                                      &gpa);
         if (ret) {
             error_setg_errno(errp, -ret,
@@ -2028,10 +2026,9 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
                                      PCI_BASE_ADDRESS_0 + (bar_idx + 1) * 4,
                                      (uint32_t)(gpa >> 32), 4);
         }
-        has_mmio_bar = true;
     }
 
-    if (!has_mmio_bar) {
+    if (nr_mmio_bars == 0) {
         error_setg(errp, "pKVM: passthrough device has no MMIO BAR");
         goto fail;
     }

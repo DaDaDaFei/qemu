@@ -23,8 +23,6 @@ typedef struct PkvmPciMmioRegion {
     uint8_t bar_idx;
     uint64_t gpa;
     uint64_t size;
-    bool is_64bit;
-    bool is_prefetchable;
 } PkvmPciMmioRegion;
 
 /*
@@ -72,8 +70,7 @@ int pkvm_pci_mmio_reserve(PkvmPciMmioAllocator *alloc, uint64_t start,
 int pkvm_pci_mmio_allocate(PkvmPciMmioAllocator *alloc, uint16_t segment,
                            uint8_t bus, uint8_t devfn, uint8_t bar_idx,
                            uint64_t size, uint64_t alignment,
-                           bool is_64bit, bool is_prefetchable,
-                           uint64_t *gpa);
+                           bool is_64bit, uint64_t *gpa);
 
 /*
  * Removes the region of a device BAR from the allocated set.  The
@@ -81,13 +78,5 @@ int pkvm_pci_mmio_allocate(PkvmPciMmioAllocator *alloc, uint16_t segment,
  */
 int pkvm_pci_mmio_release(PkvmPciMmioAllocator *alloc, uint16_t segment,
                           uint8_t bus, uint8_t devfn, uint8_t bar_idx);
-
-bool pkvm_pci_mmio_is_allocated(const PkvmPciMmioAllocator *alloc,
-                                uint16_t segment, uint8_t bus,
-                                uint8_t devfn, uint8_t bar_idx);
-
-const PkvmPciMmioRegion *pkvm_pci_mmio_find(const PkvmPciMmioAllocator *alloc,
-                                            uint16_t segment, uint8_t bus,
-                                            uint8_t devfn, uint8_t bar_idx);
 
 #endif /* HW_PCI_HOST_PKVM_PCI_MMIO_H */
