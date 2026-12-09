@@ -49,6 +49,7 @@
 #define PKVM_BP_EXT_RAMDISK_SIZE    0x0c4
 #define PKVM_BP_TYPE_OF_LOADER      0x210
 #define PKVM_BP_CMD_LINE_PTR        0x228
+#define PKVM_BP_CMDLINE_SIZE_OFF    0x238
 #define PKVM_BP_RAMDISK_IMAGE       0x218
 #define PKVM_BP_RAMDISK_SIZE        0x21c
 #define PKVM_BP_KERNEL_ALIGNMENT    0x230
@@ -64,9 +65,6 @@
 #define PKVM_ACPI_RSDP_ADDR         0xc0000
 #define PKVM_ACPI_XSDT_ADDR         0xc0100
 #define PKVM_ACPI_MADT_ADDR         0xc0200
-
-#define E820_RAM        1
-#define E820_RESERVED   2
 
 /* ---------------------------------------------------------------------- */
 /* pKVM state                                                              */
@@ -114,7 +112,18 @@ static int pkvm_guest_kvm_init(ConfidentialGuestSupport *cgs, Error **errp)
 {
     PkvmGuest *pkvm = PKVM_GUEST(cgs);
     struct kvm_protected_vm_info info = {};
+    MachineState *ms = current_machine;
     int ret;
+
+    /*
+     * Direct boot loads the kernel straight into guest RAM; without
+     * -kernel there is no firmware to fall back to and the VM would
+     * sit idle.  Fail fast instead.
+     */
+    if (!ms->kernel_filename) {
+        error_setg(errp, "pKVM: -kernel is required for direct boot");
+        return -EINVAL;
+    }
 
     /*
      * Query the protected VM firmware info.  This doubles as a check
@@ -329,12 +338,17 @@ static int pkvm_build_e820(uint8_t *zero_page)
     }
 
     for (i = 0; i < nr; i++) {
-        struct pkvm_e820_entry *dst =
-            (struct pkvm_e820_entry *)(zero_page + PKVM_BP_E820_TABLE_OFF +
-                                       i * 20);
-        dst->addr = entries[i].addr;
-        dst->size = entries[i].size;
-        dst->type = entries[i].type;
+        uint8_t *dst = zero_page + PKVM_BP_E820_TABLE_OFF + i * 20;
+
+        /*
+         * Explicit little-endian byte stores: entries are 20 bytes
+         * apart, so odd entries are not 8-byte aligned and a struct
+         * pointer store would be an unaligned (and endianness-implicit)
+         * write.
+         */
+        stq_le_p(dst, entries[i].addr);
+        stq_le_p(dst + 8, entries[i].size);
+        stl_le_p(dst + 16, entries[i].type);
     }
     zero_page[PKVM_BP_E820_ENTRIES_OFF] = nr;
 
@@ -560,6 +574,17 @@ void pkvm_direct_boot_load_kernel(void)
         exit(1);
     }
 
+    /*
+     * The MADT built by pkvm_build_acpi_tables() declares exactly one
+     * CPU; refuse larger -smp instead of letting the guest silently
+     * degrade to uniprocessor.
+     */
+    if (machine->smp.cpus != 1) {
+        error_report("pKVM: only -smp 1 is supported (got %u)",
+                     machine->smp.cpus);
+        exit(1);
+    }
+
     if (!g_file_get_contents(kernel_filename, &image_data, &image_size,
                              NULL)) {
         error_report("pKVM: could not load kernel '%s'", kernel_filename);
@@ -611,6 +636,7 @@ void pkvm_direct_boot_load_kernel(void)
     /* command line */
     if (strlen(kernel_cmdline) > 0) {
         gsize cmdline_len = strlen(kernel_cmdline) + 1;
+        uint32_t cmdline_max;
 
         /*
          * The command line lives at PKVM_BOOT_CMDLINE_ADDR and the
@@ -623,6 +649,20 @@ void pkvm_direct_boot_load_kernel(void)
             error_report("pKVM: kernel command line too long (%zu, max %u)",
                          cmdline_len,
                          PKVM_ACPI_RSDP_ADDR - PKVM_BOOT_CMDLINE_ADDR);
+            exit(1);
+        }
+
+        /*
+         * Second cap: the kernel-declared cmdline_size (boot protocol
+         * 2.06+, setup header offset 0x238).  Zero when the copied
+         * setup header is too short to carry the field; otherwise the
+         * kernel would silently truncate anything longer.
+         */
+        cmdline_max = ldl_p(zero_page + PKVM_BP_CMDLINE_SIZE_OFF);
+        if (cmdline_max && cmdline_len > cmdline_max) {
+            error_report("pKVM: kernel command line too long (%zu, "
+                         "kernel cmdline_size max %u)",
+                         cmdline_len, cmdline_max);
             exit(1);
         }
         pkvm_boot_ram_write(PKVM_BOOT_CMDLINE_ADDR,
@@ -702,6 +742,10 @@ void pkvm_direct_boot_load_kernel(void)
         stl_p(zero_page + PKVM_BP_EXT_RAMDISK_IMAGE, initrd_addr >> 32);
         stl_p(zero_page + PKVM_BP_EXT_RAMDISK_SIZE,
               (uint32_t)(initrd_size >> 32));
+
+        info_report("pKVM boot: initrd at 0x%llx size %llu",
+                    (unsigned long long)initrd_addr,
+                    (unsigned long long)initrd_size);
     }
 
     /* write the zero page last */
@@ -716,11 +760,9 @@ void pkvm_direct_boot_load_kernel(void)
     pkvm_boot.kernel_entry = PKVM_BOOT_PROT_ADDR + PKVM_KERNEL_64BIT_ENTRY;
     pkvm_boot.boot_params_addr = PKVM_BOOT_REAL_ADDR;
 
-    info_report("pKVM boot: kernel entry 0x%llx boot_params 0x%llx%s%s",
+    info_report("pKVM boot: kernel entry 0x%llx boot_params 0x%llx",
                 (unsigned long long)pkvm_boot.kernel_entry,
-                (unsigned long long)pkvm_boot.boot_params_addr,
-                initrd_size ? " initrd 0x" : "",
-                initrd_size ? "" : "");
+                (unsigned long long)pkvm_boot.boot_params_addr);
 
     g_free(zero_page);
     g_free(image_data);

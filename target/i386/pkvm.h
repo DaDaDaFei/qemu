@@ -20,7 +20,15 @@
 
 #include "qemu/osdep.h"
 #include "confidential-guest.h"
-#include <linux/kvm.h>
+
+/*
+ * Forward declarations only.  This header is compiled into
+ * pkvm-stub.c for non-KVM (including non-Linux host) builds, where
+ * <linux/kvm.h> is unavailable; the stubs only pass these types by
+ * pointer.
+ */
+struct kvm_msrs;
+struct kvm_protected_vm_ptdev_mmio_range;
 
 #define TYPE_PKVM_GUEST "pkvm-guest"
 

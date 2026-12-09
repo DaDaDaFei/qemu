@@ -667,6 +667,17 @@ void x86_load_linux(X86MachineState *x86ms,
     }
 
     /*
+     * pKVM direct boot: no BIOS, no fw_cfg; load into guest RAM.
+     * Must run before the multiboot/PVH/ELF probes below, all of
+     * which depend on firmware and would silently no-op under pKVM.
+     */
+    if (pkvm_enabled()) {
+        fclose(f);
+        pkvm_direct_boot_load_kernel();
+        return;
+    }
+
+    /*
      * kernel protocol version.
      * Please see https://www.kernel.org/doc/Documentation/x86/boot.txt
      */
@@ -742,13 +753,6 @@ void x86_load_linux(X86MachineState *x86ms,
             return;
         }
         protocol = 0;
-    }
-
-    if (pkvm_enabled()) {
-        /* pKVM direct boot: no BIOS, no fw_cfg; load into guest RAM */
-        fclose(f);
-        pkvm_direct_boot_load_kernel();
-        return;
     }
 
     if (protocol < 0x200 || !(header[0x211] & 0x01)) {
