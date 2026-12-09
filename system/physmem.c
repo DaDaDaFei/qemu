@@ -1936,18 +1936,7 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
     if (new_block->host) {
         qemu_ram_setup_dump(new_block->host, new_block->max_length);
-        if (getenv("QEMU_PKVM_NO_THP")) {
-            /*
-             * pKVM: transparent huge pages confuse the host page
-             * tracking of the protected guest (the hypervisor works
-             * on 4K granularity); allow opting out via env var.
-             */
-            qemu_madvise(new_block->host, new_block->max_length,
-                         QEMU_MADV_NOHUGEPAGE);
-        } else {
-            qemu_madvise(new_block->host, new_block->max_length,
-                         QEMU_MADV_HUGEPAGE);
-        }
+        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
         /*
          * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
          * Configure it unless the machine is a qtest server, in which case

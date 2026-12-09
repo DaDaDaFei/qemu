@@ -930,7 +930,7 @@ struct kvm_hyperv_eventfd {
 
 #define KVM_PROTECTED_VM_PTDEV_PCI_ID_VERSION	1
 
-#define KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR	0
+#define KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR	1
 
 struct kvm_protected_vm_info {
 	__u64 firmware_size;

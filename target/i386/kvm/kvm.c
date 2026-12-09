@@ -3564,6 +3564,16 @@ static int kvm_put_msr_feature_control(X86CPU *cpu)
         return 0;
     }
 
+    /*
+     * pKVM: MSR_IA32_FEATURE_CONTROL is owned by the pKVM hypervisor.
+     * The kernel's pkvm_set_msr() allowlist (arch/x86/kvm/pkvm/pkvm.c)
+     * rejects it with -EPERM once the vCPU is protected, and crosvm
+     * does not set it either.  Skip the write for a protected VM.
+     */
+    if (pkvm_enabled()) {
+        return 0;
+    }
+
     ret = kvm_put_one_msr(cpu, MSR_IA32_FEATURE_CONTROL,
                           cpu->env.msr_ia32_feature_control);
     if (ret < 0) {
@@ -4502,11 +4512,23 @@ static int kvm_get_msrs(X86CPU *cpu)
 
     if (ret < cpu->kvm_msr_buf->nmsrs) {
         struct kvm_msr_entry *e = &cpu->kvm_msr_buf->entries[ret];
-        error_report("error: failed to get MSR 0x%" PRIx32,
-                     (uint32_t)e->index);
+
+        /*
+         * pKVM: partial success is expected for protected VMs.  The
+         * pKVM hypervisor rejects reads of MSRs it owns (e.g. Hyper-V
+         * synthetic MSRs) once the vCPU state is protected.  The
+         * processing loop below iterates over "ret", so the MSRs that
+         * were read successfully are still applied to env.
+         */
+        if (!pkvm_enabled()) {
+            error_report("error: failed to get MSR 0x%" PRIx32,
+                         (uint32_t)e->index);
+        }
     }
 
-    assert(ret == cpu->kvm_msr_buf->nmsrs);
+    if (!pkvm_enabled()) {
+        assert(ret == cpu->kvm_msr_buf->nmsrs);
+    }
     /*
      * MTRR masks: Each mask consists of 5 parts
      * a  10..0: must be zero
