@@ -8,11 +8,8 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/error-report.h"
 #include "qemu/host-utils.h"
 #include "hw/pci-host/pkvm_pci_mmio.h"
-
-#define PKVM_MMIO_WINDOW_NONE 0
 
 PkvmPciMmioAllocator *pkvm_pci_mmio_allocator_new(uint64_t low_start,
                                                   uint64_t low_end,
@@ -175,31 +172,10 @@ static const PkvmPciMmioRegion *pkvm_mmio_lookup(
     return NULL;
 }
 
-bool pkvm_pci_mmio_is_allocated(const PkvmPciMmioAllocator *alloc,
-                                uint16_t segment, uint8_t bus,
-                                uint8_t devfn, uint8_t bar_idx)
-{
-    if (!alloc) {
-        return false;
-    }
-    return pkvm_mmio_lookup(alloc, segment, bus, devfn, bar_idx) != NULL;
-}
-
-const PkvmPciMmioRegion *pkvm_pci_mmio_find(const PkvmPciMmioAllocator *alloc,
-                                            uint16_t segment, uint8_t bus,
-                                            uint8_t devfn, uint8_t bar_idx)
-{
-    if (!alloc) {
-        return NULL;
-    }
-    return pkvm_mmio_lookup(alloc, segment, bus, devfn, bar_idx);
-}
-
 int pkvm_pci_mmio_allocate(PkvmPciMmioAllocator *alloc, uint16_t segment,
                            uint8_t bus, uint8_t devfn, uint8_t bar_idx,
                            uint64_t size, uint64_t alignment,
-                           bool is_64bit, bool is_prefetchable,
-                           uint64_t *gpa)
+                           bool is_64bit, uint64_t *gpa)
 {
     PkvmPciMmioRegion r;
     uint64_t addr;
@@ -248,8 +224,6 @@ int pkvm_pci_mmio_allocate(PkvmPciMmioAllocator *alloc, uint16_t segment,
     r.bar_idx = bar_idx;
     r.gpa = addr;
     r.size = size;
-    r.is_64bit = is_64bit;
-    r.is_prefetchable = is_prefetchable;
     g_array_append_val(alloc->allocated, r);
 
     *gpa = addr;

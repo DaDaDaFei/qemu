@@ -18,15 +18,6 @@ void pkvm_direct_boot_setup_vcpu(void)
 {
 }
 
-void pkvm_filter_msr_buf(struct kvm_msrs *msrs)
-{
-}
-
-bool pkvm_msr_allowed(uint32_t index)
-{
-    return false;
-}
-
 int pkvm_guest_register_ptdev(uint16_t host_segment, uint16_t host_bdf,
                               uint16_t guest_segment, uint16_t guest_bdf)
 {
