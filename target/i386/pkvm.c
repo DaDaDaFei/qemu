@@ -28,14 +28,21 @@
 /* ---------------------------------------------------------------------- */
 
 #define PKVM_BOOT_GDT_OFFSET        0x1500
-#define PKVM_BOOT_IDT_OFFSET        0x1528
+/* One 8-byte gate right after the 6-entry GDT (48 bytes). */
+#define PKVM_BOOT_IDT_OFFSET        0x1530
 #define PKVM_BOOT_STACK_POINTER     0x8000
 #define PKVM_BOOT_PML4_ADDR         0x9000
 #define PKVM_BOOT_PDPTE_ADDR        0xa000
 #define PKVM_BOOT_PDE_ADDR          0xb000
 #define PKVM_BOOT_REAL_ADDR         0x10000
 #define PKVM_BOOT_CMDLINE_ADDR      0x20000
-#define PKVM_BOOT_PROT_ADDR         0x100000
+/*
+ * The protected-mode kernel is loaded 2MiB-aligned, matching the
+ * kernel's native kernel_alignment (CONFIG_PHYSICAL_ALIGN).  The
+ * decompressor then moves the expanded image to LOAD_PHYSICAL_ADDR
+ * (16MiB) either way.
+ */
+#define PKVM_BOOT_PROT_ADDR         0x200000
 #define PKVM_KERNEL_64BIT_ENTRY     0x200
 
 /* boot_params (zero page) field offsets, per the x86 Linux boot protocol */
@@ -52,13 +59,10 @@
 #define PKVM_BP_CMDLINE_SIZE_OFF    0x238
 #define PKVM_BP_RAMDISK_IMAGE       0x218
 #define PKVM_BP_RAMDISK_SIZE        0x21c
-#define PKVM_BP_KERNEL_ALIGNMENT    0x230
 #define PKVM_BP_XLOADFLAGS          0x236
 #define PKVM_BP_ACPI_RSDP_ADDR      0x070
 
 #define XLF_KERNEL_64               0x1
-/* Must be non-zero (crosvm KERNEL_MIN_ALIGNMENT_BYTES) */
-#define KERNEL_MIN_ALIGNMENT_BYTES  0x1000000
 
 /* Minimal ACPI tables live in the E820-reserved [0xc0000, 0x100000) window
  * (no option ROM is loaded for direct boot, so the area is plain RAM). */
@@ -622,7 +626,12 @@ void pkvm_direct_boot_load_kernel(void)
     /* patch the setup header (mirrors crosvm configure_boot_params) */
     zero_page[PKVM_BP_TYPE_OF_LOADER] = 0xff;       /* unknown loader */
     stl_p(zero_page + PKVM_BP_CMD_LINE_PTR, PKVM_BOOT_CMDLINE_ADDR);
-    stl_p(zero_page + PKVM_BP_KERNEL_ALIGNMENT, KERNEL_MIN_ALIGNMENT_BYTES);
+    /*
+     * kernel_alignment is left at the kernel's native
+     * CONFIG_PHYSICAL_ALIGN (2MiB): the image is loaded 2MiB-aligned
+     * (PKVM_BOOT_PROT_ADDR), so the boot protocol invariant
+     * "load address aligned to kernel_alignment" holds as declared.
+     */
 
     /* E820 map */
     if (pkvm_build_e820(zero_page) < 0) {
