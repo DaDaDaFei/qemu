@@ -48,15 +48,22 @@
 #define PKVM_BP_EXT_RAMDISK_IMAGE   0x0c0
 #define PKVM_BP_EXT_RAMDISK_SIZE    0x0c4
 #define PKVM_BP_TYPE_OF_LOADER      0x210
-#define PKVM_BP_CMD_LINE_PTR        0x224
+#define PKVM_BP_CMD_LINE_PTR        0x228
 #define PKVM_BP_RAMDISK_IMAGE       0x218
 #define PKVM_BP_RAMDISK_SIZE        0x21c
 #define PKVM_BP_KERNEL_ALIGNMENT    0x230
 #define PKVM_BP_XLOADFLAGS          0x236
+#define PKVM_BP_ACPI_RSDP_ADDR      0x070
 
 #define XLF_KERNEL_64               0x1
 /* Must be non-zero (crosvm KERNEL_MIN_ALIGNMENT_BYTES) */
 #define KERNEL_MIN_ALIGNMENT_BYTES  0x1000000
+
+/* Minimal ACPI tables live in the E820-reserved [0xc0000, 0x100000) window
+ * (no option ROM is loaded for direct boot, so the area is plain RAM). */
+#define PKVM_ACPI_RSDP_ADDR         0xc0000
+#define PKVM_ACPI_XSDT_ADDR         0xc0100
+#define PKVM_ACPI_MADT_ADDR         0xc0200
 
 #define E820_RAM        1
 #define E820_RESERVED   2
@@ -252,7 +259,7 @@ static int pkvm_build_e820(uint8_t *zero_page)
         return -1;
     }
 
-    for (i = 0; i < n && nr < 2 * PKVM_BP_E820_MAX_ENTRIES; i++) {
+    for (i = 0; i < n; i++) {
         uint64_t start = table[i].address;
         uint64_t end = table[i].address + table[i].length;
         uint32_t type = table[i].type;
@@ -261,11 +268,21 @@ static int pkvm_build_e820(uint8_t *zero_page)
                         start < 0x100000 && end > 0xa0000;
 
         if (!overlaps) {
+            if (nr >= 2 * PKVM_BP_E820_MAX_ENTRIES) {
+                error_report("pKVM boot: E820 staging overflow");
+                return -1;
+            }
             entries[nr].addr = start;
             entries[nr].size = end - start;
             entries[nr].type = type;
             nr++;
             continue;
+        }
+
+        /* The legacy-hole split below emits up to three entries. */
+        if (nr + 3 > 2 * PKVM_BP_E820_MAX_ENTRIES) {
+            error_report("pKVM boot: E820 staging overflow");
+            return -1;
         }
 
         if (start < 0xa0000) {
@@ -321,11 +338,8 @@ static int pkvm_build_e820(uint8_t *zero_page)
     }
     zero_page[PKVM_BP_E820_ENTRIES_OFF] = nr;
 
-    for (i = 0; i < nr; i++) {
-        info_report("pKVM E820[%d]: addr=0x%016llx size=0x%016llx type=%u",
-                    i, (unsigned long long)entries[i].addr,
-                    (unsigned long long)entries[i].size, entries[i].type);
-    }
+    info_report("pKVM E820: %d entries (RAM/RESERVED split of the "
+                "0xa0000-0x100000 gap applied)", nr);
 
     return 0;
 }
@@ -345,12 +359,12 @@ static void pkvm_write_gdt_and_idt(void)
         0x0000000000000000,          /* 0x28: TSS base high dword */
     };
     const uint64_t idt_zero = 0;
-    int ret;
+    MemTxResult ret;
 
     ret = address_space_write(&address_space_memory, PKVM_BOOT_GDT_OFFSET,
                               MEMTXATTRS_UNSPECIFIED,
                               pkvm_gdt_table, sizeof(pkvm_gdt_table));
-    if (ret != sizeof(pkvm_gdt_table)) {
+    if (ret != MEMTX_OK) {
         error_report("pKVM boot: failed to write GDT");
         exit(1);
     }
@@ -358,7 +372,7 @@ static void pkvm_write_gdt_and_idt(void)
     ret = address_space_write(&address_space_memory, PKVM_BOOT_IDT_OFFSET,
                               MEMTXATTRS_UNSPECIFIED, &idt_zero,
                               sizeof(idt_zero));
-    if (ret != sizeof(idt_zero)) {
+    if (ret != MEMTX_OK) {
         error_report("pKVM boot: failed to write IDT");
         exit(1);
     }
@@ -376,7 +390,7 @@ static void pkvm_write_page_tables(void)
     uint64_t pml4[512] = {};
     uint64_t pdpte[512] = {};
     uint64_t pde[4 * 512];
-    int ret;
+    MemTxResult ret;
     int i, j;
 
     pml4[0] = PKVM_BOOT_PDPTE_ADDR | PDE_FLAGS_TABLE_REFERENCE;
@@ -394,47 +408,134 @@ static void pkvm_write_page_tables(void)
 
     ret = address_space_write(&address_space_memory, PKVM_BOOT_PML4_ADDR,
                               MEMTXATTRS_UNSPECIFIED, pml4, sizeof(pml4));
-    if (ret != sizeof(pml4)) {
+    if (ret != MEMTX_OK) {
         error_report("pKVM boot: failed to write PML4");
         exit(1);
     }
     ret = address_space_write(&address_space_memory, PKVM_BOOT_PDPTE_ADDR,
                               MEMTXATTRS_UNSPECIFIED, pdpte, sizeof(pdpte));
-    if (ret != sizeof(pdpte)) {
+    if (ret != MEMTX_OK) {
         error_report("pKVM boot: failed to write PDPTE");
         exit(1);
     }
     ret = address_space_write(&address_space_memory, PKVM_BOOT_PDE_ADDR,
                               MEMTXATTRS_UNSPECIFIED, pde, sizeof(pde));
-    if (ret != sizeof(pde)) {
+    if (ret != MEMTX_OK) {
         error_report("pKVM boot: failed to write PDEs");
         exit(1);
     }
 }
 
-static void pkvm_ram_writeback_check(uint64_t addr, const void *buf,
-                                     size_t len, const char *what)
+static void pkvm_boot_ram_write(uint64_t addr, const void *buf,
+                                size_t len, const char *what)
 {
-    uint8_t *readback = g_malloc(len);
-    size_t written;
+    MemTxResult ret = address_space_write(&address_space_memory, addr,
+                                          MEMTXATTRS_UNSPECIFIED, buf, len);
 
-    written = address_space_write(&address_space_memory, addr,
-                                  MEMTXATTRS_UNSPECIFIED, buf, len);
-    if (written != len) {
-        error_report("pKVM boot: %s write failed at 0x%llx "
-                     "(written %zu of %zu)",
-                     what, (unsigned long long)addr, written, len);
+    if (ret != MEMTX_OK) {
+        error_report("pKVM boot: %s write failed at 0x%llx (MemTxResult %u)",
+                     what, (unsigned long long)addr, ret);
+        exit(1);
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Direct boot: minimal ACPI tables (RSDP/XSDT/MADT)                       */
+/* ---------------------------------------------------------------------- */
+
+static uint8_t acpi_checksum8(const uint8_t *data, size_t len)
+{
+    uint8_t sum = 0;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        sum += data[i];
+    }
+    return sum;
+}
+
+static void acpi_init_sdt_header(uint8_t *sdt, const char *sig,
+                                 uint32_t length, uint8_t revision,
+                                 const char *oem_table_id)
+{
+    memcpy(sdt, sig, 4);
+    stl_p(sdt + 4, length);
+    sdt[8] = revision;
+    memcpy(sdt + 10, "QEMU  ", 6);
+    memcpy(sdt + 16, oem_table_id, 8);
+    stl_p(sdt + 24, 1);                 /* OEM revision */
+    memcpy(sdt + 28, "QEMU", 4);        /* creator ID */
+    stl_p(sdt + 32, 1);                 /* creator revision */
+}
+
+/*
+ * The pKVM guest kernel consumes the MADT to register the local APIC
+ * address (register_lapic_address() builds the FIX_APIC_BASE fixmap);
+ * without ACPI tables the boot panics in init_IRQ with a page fault on
+ * the un-mapped APIC fixmap page.
+ *
+ * Layout (all inside the E820-reserved legacy window):
+ *   RSDP @ 0xc0000, XSDT @ 0xc0100, MADT @ 0xc0200
+ * and boot_params.acpi_rsdp_addr points at the RSDP so the kernel does
+ * not have to scan the legacy BIOS area.
+ */
+static void pkvm_build_acpi_tables(uint8_t *zero_page)
+{
+    uint8_t rsdp[36] = { 0 };
+    uint8_t xsdt[44] = { 0 };
+    uint8_t madt[64] = { 0 };
+    uint8_t check[8];
+
+    /* MADT: header + local APIC addr/flags + one CPU + one IO APIC */
+    acpi_init_sdt_header(madt, "APIC", sizeof(madt), 5, "QEMUMADT");
+    stl_p(madt + 36, 0xfee00000);       /* local interrupt controller addr */
+    stl_p(madt + 40, 1);                /* flags: PCAT_COMPAT */
+    madt[44] = 0;                       /* type: Processor Local APIC */
+    madt[45] = 8;                       /* length */
+    madt[46] = 0;                       /* ACPI processor id */
+    madt[47] = 0;                       /* APIC id */
+    madt[48] = 1;                       /* flags: enabled */
+    madt[52] = 1;                       /* type: I/O APIC */
+    madt[53] = 12;                      /* length */
+    madt[54] = 0;                       /* IO APIC id */
+    madt[55] = 0;                       /* reserved */
+    stl_p(madt + 56, 0xfec00000);       /* IO APIC address */
+    stl_p(madt + 60, 0);                /* GSI base */
+    madt[9] = (uint8_t)(0 - acpi_checksum8(madt, sizeof(madt)));
+
+    /* XSDT: header + MADT pointer */
+    acpi_init_sdt_header(xsdt, "XSDT", sizeof(xsdt), 1, "QEMUXSDT");
+    stq_p(xsdt + 36, PKVM_ACPI_MADT_ADDR);
+    xsdt[9] = (uint8_t)(0 - acpi_checksum8(xsdt, sizeof(xsdt)));
+
+    /* RSDP v2 */
+    memcpy(rsdp, "RSD PTR ", 8);
+    memcpy(rsdp + 9, "QEMU  ", 6);
+    rsdp[15] = 2;                       /* revision: ACPI 2.0+ */
+    stl_p(rsdp + 16, 0);                /* RSDT addr (none) */
+    stl_p(rsdp + 20, sizeof(rsdp));     /* length */
+    stq_p(rsdp + 24, PKVM_ACPI_XSDT_ADDR);
+    rsdp[8] = (uint8_t)(0 - acpi_checksum8(rsdp, 20));
+    rsdp[32] = (uint8_t)(0 - acpi_checksum8(rsdp, sizeof(rsdp)));
+
+    pkvm_boot_ram_write(PKVM_ACPI_RSDP_ADDR, rsdp, sizeof(rsdp), "RSDP");
+    pkvm_boot_ram_write(PKVM_ACPI_XSDT_ADDR, xsdt, sizeof(xsdt), "XSDT");
+    pkvm_boot_ram_write(PKVM_ACPI_MADT_ADDR, madt, sizeof(madt), "MADT");
+
+    /* guard against a ROM overlay silently dropping the writes */
+    address_space_read(&address_space_memory, PKVM_ACPI_RSDP_ADDR,
+                       MEMTXATTRS_UNSPECIFIED, check, sizeof(check));
+    if (memcmp(check, "RSD PTR ", 8) != 0) {
+        error_report("pKVM boot: RSDP readback mismatch at 0x%x",
+                     PKVM_ACPI_RSDP_ADDR);
         exit(1);
     }
 
-    cpu_physical_memory_read(addr, readback, len);
-    if (memcmp(readback, buf, len) != 0) {
-        error_report("pKVM boot: %s readback mismatch at 0x%llx",
-                     what, (unsigned long long)addr);
-        exit(1);
-    }
+    stq_p(zero_page + PKVM_BP_ACPI_RSDP_ADDR, PKVM_ACPI_RSDP_ADDR);
 
-    g_free(readback);
+    info_report("pKVM boot: ACPI RSDP@0x%x XSDT@0x%x MADT@0x%x",
+                PKVM_ACPI_RSDP_ADDR, PKVM_ACPI_XSDT_ADDR,
+                PKVM_ACPI_MADT_ADDR);
 }
 
 void pkvm_direct_boot_load_kernel(void)
@@ -504,11 +605,28 @@ void pkvm_direct_boot_load_kernel(void)
         exit(1);
     }
 
+    /* minimal ACPI tables (RSDP/XSDT/MADT) + acpi_rsdp_addr */
+    pkvm_build_acpi_tables(zero_page);
+
     /* command line */
     if (strlen(kernel_cmdline) > 0) {
         gsize cmdline_len = strlen(kernel_cmdline) + 1;
-        pkvm_ram_writeback_check(PKVM_BOOT_CMDLINE_ADDR,
-                                 kernel_cmdline, cmdline_len, "cmdline");
+
+        /*
+         * The command line lives at PKVM_BOOT_CMDLINE_ADDR and the
+         * minimal ACPI tables at PKVM_ACPI_RSDP_ADDR; refuse a
+         * command line long enough to overrun the ACPI area (the
+         * RSDP readback in pkvm_build_acpi_tables() has already
+         * passed by this point, so an overflow would be silent).
+         */
+        if (cmdline_len > PKVM_ACPI_RSDP_ADDR - PKVM_BOOT_CMDLINE_ADDR) {
+            error_report("pKVM: kernel command line too long (%zu, max %u)",
+                         cmdline_len,
+                         PKVM_ACPI_RSDP_ADDR - PKVM_BOOT_CMDLINE_ADDR);
+            exit(1);
+        }
+        pkvm_boot_ram_write(PKVM_BOOT_CMDLINE_ADDR,
+                            kernel_cmdline, cmdline_len, "cmdline");
     }
 
     /*
@@ -541,8 +659,8 @@ void pkvm_direct_boot_load_kernel(void)
     }
 
     prot_size = image_size - setup_size;
-    pkvm_ram_writeback_check(PKVM_BOOT_PROT_ADDR, image + setup_size,
-                             prot_size, "kernel");
+    pkvm_boot_ram_write(PKVM_BOOT_PROT_ADDR, image + setup_size,
+                        prot_size, "kernel");
 
     /* initrd */
     if (initrd_filename) {
@@ -564,8 +682,19 @@ void pkvm_direct_boot_load_kernel(void)
         }
         initrd_addr = (initrd_max - initrd_size) & ~4095ull;
 
-        pkvm_ram_writeback_check(initrd_addr, initrd_data, initrd_size,
-                                 "initrd");
+        /*
+         * Refuse an initrd that would overlap the protected-mode
+         * kernel (or anything below it: GDT, page tables, boot
+         * params and the command line all live under 0x100000).
+         */
+        if (initrd_addr < PKVM_BOOT_PROT_ADDR + prot_size) {
+            error_report("pKVM: initrd at 0x%llx overlaps the kernel image",
+                         (unsigned long long)initrd_addr);
+            exit(1);
+        }
+
+        pkvm_boot_ram_write(initrd_addr, initrd_data, initrd_size,
+                            "initrd");
 
         stl_p(zero_page + PKVM_BP_RAMDISK_IMAGE, initrd_addr & 0xffffffff);
         stl_p(zero_page + PKVM_BP_RAMDISK_SIZE,
@@ -575,10 +704,9 @@ void pkvm_direct_boot_load_kernel(void)
               (uint32_t)(initrd_size >> 32));
     }
 
-    /* write the zero page last, with a full readback check */
-    pkvm_ram_writeback_check(PKVM_BOOT_REAL_ADDR, zero_page, 4096,
-                             "boot_params");
-    info_report("pKVM: boot_params 4KiB readback PASS");
+    /* write the zero page last */
+    pkvm_boot_ram_write(PKVM_BOOT_REAL_ADDR, zero_page, 4096,
+                        "boot_params");
 
     /* GDT/IDT and identity page tables */
     pkvm_write_gdt_and_idt();

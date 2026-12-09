@@ -15,6 +15,8 @@
 #include "hw/pci-host/q35.h"
 #include "hw/pci-host/pkvm_pci_mmio.h"
 #include "hw/pci/pcie_host.h"
+#include "hw/i386/pc.h"
+#include "hw/i386/x86.h"
 
 #define Q35_PKVM_ECAM_DEFAULT_SIZE  (256 * 1024 * 1024)
 
@@ -60,13 +62,28 @@ PkvmPciMmioAllocator *q35_pkvm_create_allocator(Q35PCIHost *s,
     uint64_t low_start, low_end;
     uint64_t high_end;
 
-    /* low window: the MCH pci hole, [below 4G RAM, IOAPIC) */
-    if (range_is_empty(&mch->pci_hole)) {
+    /*
+     * The 64-bit window must start above all guest RAM (including
+     * hotplug / CXL device memory).  With pKVM direct boot there is no
+     * firmware to fix up the guest resource view, so the w64-derived
+     * hole64_start can be 0 or fall below the guest RAM top; reject
+     * such layouts instead of allowing BAR allocations over guest
+     * memory.  pc_pci_hole64_start() is always >= 4 GiB, so this also
+     * enforces the high_start >= 2^32 invariant.
+     */
+    if (hole64_start < pc_pci_hole64_start()) {
         return NULL;
     }
-    low_start = range_lob(&mch->pci_hole);
-    low_end = range_upb(&mch->pci_hole) + 1;
-    if (low_start >= low_end) {
+
+    /* low window: [top of below-4G RAM, IOAPIC).  In QEMU 9.1 the MCH
+     * pci_hole range is never populated, so derive it from the
+     * machine below-4G memory size instead. */
+    {
+        X86MachineState *x86ms = X86_MACHINE(qdev_get_machine());
+        low_start = ROUND_UP(x86ms->below_4g_mem_size, 16 * 1024 * 1024);
+        low_end = 0xFEC00000ULL;
+    }
+    if (low_start + 16 * 1024 * 1024 > low_end) {
         return NULL;
     }
 
@@ -80,7 +97,6 @@ PkvmPciMmioAllocator *q35_pkvm_create_allocator(Q35PCIHost *s,
         return NULL;
     }
     high_end = ROUND_UP(high_end, 1ULL << 30);
-
     alloc = pkvm_pci_mmio_allocator_new(low_start, low_end,
                                         hole64_start, high_end);
     if (!alloc) {

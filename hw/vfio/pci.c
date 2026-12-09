@@ -1868,17 +1868,25 @@ static int vfio_pkvm_add_bar_range(
 
     if (msix) {
         if (msix->table_bar == bar) {
-            excl_start[n_excl] = msix->table_offset & ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
-            excl_end[n_excl] = ROUND_UP(msix->table_offset +
-                                        msix->entries * PCI_MSIX_ENTRY_SIZE,
-                                        VFIO_PKVM_PAGE_SIZE);
+            uint64_t start = msix->table_offset &
+                             ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
+            uint64_t end_off = (uint64_t)msix->table_offset +
+                               (uint64_t)msix->entries * PCI_MSIX_ENTRY_SIZE;
+
+            excl_start[n_excl] = start;
+            excl_end[n_excl] = MAX(ROUND_UP(end_off, VFIO_PKVM_PAGE_SIZE),
+                                   start + VFIO_PKVM_PAGE_SIZE);
             n_excl++;
         }
         if (msix->pba_bar == bar) {
-            excl_start[n_excl] = msix->pba_offset & ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
-            excl_end[n_excl] = ROUND_UP(msix->pba_offset +
-                                        DIV_ROUND_UP(msix->entries, 64) * 8,
-                                        VFIO_PKVM_PAGE_SIZE);
+            uint64_t start = msix->pba_offset &
+                             ~((uint64_t)VFIO_PKVM_PAGE_SIZE - 1);
+            uint64_t end_off = (uint64_t)msix->pba_offset +
+                               (uint64_t)DIV_ROUND_UP(msix->entries, 64) * 8;
+
+            excl_start[n_excl] = start;
+            excl_end[n_excl] = MAX(ROUND_UP(end_off, VFIO_PKVM_PAGE_SIZE),
+                                   start + VFIO_PKVM_PAGE_SIZE);
             n_excl++;
         }
     }
@@ -1935,6 +1943,13 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
         return false;
     }
 
+    /*
+     * The BARs are programmed below from realize(), before
+     * pci_qdev_realize() powers the device on; without power the
+     * writes would be dropped by pci_update_mappings().
+     */
+    pci_set_power(pdev, true);
+
     /* Save BARs and command register for rollback. */
     saved_cmd = pci_get_word(pdev->config + PCI_COMMAND);
     for (i = 0; i < 6; i++) {
@@ -1942,34 +1957,75 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
                                      i * 4);
     }
 
-    /* Pre-allocate and pin guest addresses, program the BARs. */
+    /*
+     * Pre-allocate and pin guest addresses, program the BARs.
+     *
+     * Allocate the smallest BAR first.  With pKVM direct boot there is
+     * no firmware to assign resources, so the guest re-assigns every
+     * BAR with pbus_assign_resources_sorted() + find_resource(), which
+     * packs small BARs into the low-address holes left behind by the
+     * alignment of larger BARs.  A monotonic cursor that allocates in
+     * BAR index order cannot reproduce that: on the P40 the 32 MiB
+     * BAR3 landed past BAR1's 32 GiB alignment (0x1000000000) while
+     * the guest assigned it the window start (0x140000000).  Issuing
+     * the allocations smallest-first makes the existing cursor produce
+     * the same layout for the single-device case.
+     */
+    struct {
+        int idx;
+        uint64_t size;
+    } mmio_bars[PCI_ROM_SLOT];
+    int nr_mmio_bars = 0;
+
     for (i = 0; i < PCI_ROM_SLOT; i++) {
         VFIOBAR *bar = &vdev->bars[i];
-        PCIIORegion *r = &pdev->io_regions[i];
-        bool is_64 = bar->mem64;
-        uint64_t gpa;
 
-        if (!bar->size || bar->ioport) {
-            continue;
+        if (bar->size && !bar->ioport) {
+            mmio_bars[nr_mmio_bars].idx = i;
+            mmio_bars[nr_mmio_bars].size = bar->size;
+            nr_mmio_bars++;
         }
+    }
+
+    /* insertion sort, ascending by size (stable for equal sizes) */
+    for (i = 1; i < nr_mmio_bars; i++) {
+        int idx = mmio_bars[i].idx;
+        uint64_t size = mmio_bars[i].size;
+        int j = i;
+
+        while (j > 0 && mmio_bars[j - 1].size > size) {
+            mmio_bars[j] = mmio_bars[j - 1];
+            j--;
+        }
+        mmio_bars[j].idx = idx;
+        mmio_bars[j].size = size;
+    }
+
+    for (i = 0; i < nr_mmio_bars; i++) {
+        int bar_idx = mmio_bars[i].idx;
+        VFIOBAR *bar = &vdev->bars[bar_idx];
+        PCIIORegion *r = &pdev->io_regions[bar_idx];
+        uint64_t gpa;
 
         ret = pkvm_pci_mmio_allocate(alloc, 0,
                                      pci_dev_bus_num(pdev), pdev->devfn,
-                                     i, bar->size, bar->size, is_64,
+                                     bar_idx, bar->size, bar->size,
+                                     bar->mem64,
                                      bar->type & PCI_BASE_ADDRESS_MEM_PREFETCH,
                                      &gpa);
         if (ret) {
             error_setg_errno(errp, -ret,
                              "pKVM: failed to allocate guest address "
-                             "for BAR %d", i);
+                             "for BAR %d", bar_idx);
             goto fail;
         }
 
         r->pinned_addr = gpa;
-        pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + i * 4,
+        pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + bar_idx * 4,
                                  (uint32_t)gpa, 4);
-        if (is_64) {
-            pci_default_write_config(pdev, PCI_BASE_ADDRESS_0 + (i + 1) * 4,
+        if (bar->mem64) {
+            pci_default_write_config(pdev,
+                                     PCI_BASE_ADDRESS_0 + (bar_idx + 1) * 4,
                                      (uint32_t)(gpa >> 32), 4);
         }
         has_mmio_bar = true;
@@ -1988,6 +2044,7 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
     for (i = 0; i < PCI_ROM_SLOT; i++) {
         VFIOBAR *bar = &vdev->bars[i];
         VFIORegion *region = &bar->region;
+        PCIIORegion *r = &pdev->io_regions[i];
         int j;
 
         if (bar->ioport || !region->size ||
@@ -1996,8 +2053,27 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
             continue;
         }
 
+        /*
+         * Fail before the metadata ioctl if this BAR carries no guest
+         * address pinned by the allocation loop above.  A pread()
+         * failure in vfio_bar_prepare() leaves bar->size zero, the
+         * allocation loop then skips the BAR and pinned_addr stays
+         * PCI_BAR_UNMAPPED; passing it on would only be caught later
+         * by the hypervisor with a misleading ioctl error.
+         */
+        if (r->pinned_addr == PCI_BAR_UNMAPPED) {
+            error_setg(errp, "pKVM: MMIO BAR %d has no assigned guest "
+                             "address", i);
+            goto fail;
+        }
+
         for (j = 0; j < region->nr_mmaps; j++) {
             VFIOMmap *mmap = &region->mmaps[j];
+
+            /* Only successfully mapped areas may be published. */
+            if (!mmap->mmap) {
+                continue;
+            }
 
             ret = vfio_pkvm_add_bar_range(ranges, &nr_ranges, i,
                                           pdev->io_regions[i].pinned_addr,
@@ -2014,20 +2090,21 @@ static bool vfio_pkvm_register_ptdev(VFIOPCIDevice *vdev, Error **errp)
         error_setg(errp, "pKVM: device exposes no mappable MMIO BAR");
         goto fail;
     }
-
-    /* Step 1: publish the MMIO metadata contract. */
+    /* Step 1: publish the MMIO metadata contract (indexed by host BDF). */
     guest_bdf = (pci_dev_bus_num(pdev) << 8) | pdev->devfn;
-    ret = pkvm_guest_set_ptdev_mmio_metadata(0, guest_bdf, ranges, nr_ranges);
+    ret = vfio_pkvm_parse_host_bdf(vdev, &host_seg, &host_bdf);
+    if (ret) {
+        error_setg_errno(errp, -ret, "pKVM: failed to parse host BDF");
+        goto fail;
+    }
+    ret = pkvm_guest_set_ptdev_mmio_metadata(host_seg, host_bdf, ranges, nr_ranges);
     if (ret) {
         error_setg_errno(errp, -ret, "pKVM: SET_PTDEV_MMIO_METADATA failed");
         goto fail;
     }
 
     /* Step 2: the host/guest PCI address mapping. */
-    ret = vfio_pkvm_parse_host_bdf(vdev, &host_seg, &host_bdf);
-    if (!ret) {
-        ret = pkvm_guest_register_ptdev(host_seg, host_bdf, 0, guest_bdf);
-    }
+    ret = pkvm_guest_register_ptdev(host_seg, host_bdf, 0, guest_bdf);
     if (ret) {
         /*
          * Fail-safe, not fail-closed: the MMIO metadata published in
